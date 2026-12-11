@@ -1,0 +1,95 @@
+name: FreeGame Radar
+
+on:
+  schedule:
+    # Every 15 minutes. The offset avoids the busiest minute of the hour.
+    - cron: "7,22,37,52 * * * *"
+      timezone: "Europe/Warsaw"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Scan and print results without sending to Discord"
+        type: boolean
+        default: false
+
+concurrency:
+  # Never let two runs read/modify the committed SQLite database at the same time.
+  group: freegame-radar
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  monitor:
+    name: Scan stores and notify Discord
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository with the latest database
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Scan stores and enqueue notifications
+        id: scan
+        continue-on-error: true
+        env:
+          STORE_COUNTRY: "PL"
+          STORE_LOCALE: "pl-PL"
+          TIMEZONE: "Europe/Warsaw"
+          DATABASE_PATH: "data/freegame_radar.db"
+          LOG_LEVEL: "INFO"
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python -m app.main --dry-run
+          else
+            python -m app.main --scan-only
+          fi
+
+      # The pending queue must be on the remote before Discord is called. If the
+      # runner dies during delivery, the next run sees the saved pending row and
+      # retries instead of creating a duplicate.
+      - name: Persist pending queue
+        id: persist_pending
+        if: github.event.inputs.dry_run != 'true'
+        env:
+          DATABASE_PATH: "data/freegame_radar.db"
+          LOG_LEVEL: "INFO"
+        run: python -m app.persist
+
+      - name: Send queued notifications
+        id: send
+        if: github.event.inputs.dry_run != 'true'
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DATABASE_PATH: "data/freegame_radar.db"
+          LOG_LEVEL: "INFO"
+          MAX_NOTIFICATIONS_PER_RUN: "10"
+        run: python -m app.main --send-only
+
+      # Delivery results and the heartbeat are saved even when sending failed.
+      - name: Persist delivery results
+        id: persist_results
+        if: always() && steps.scan.outcome != 'skipped' && github.event.inputs.dry_run != 'true'
+        env:
+          DATABASE_PATH: "data/freegame_radar.db"
+          LOG_LEVEL: "INFO"
+        run: python -m app.persist --heartbeat
+
+      - name: Report failure
+        if: always() && (steps.scan.outcome == 'failure' || steps.send.outcome == 'failure' || steps.persist_pending.outcome == 'failure' || steps.persist_results.outcome == 'failure')
+        run: |
+          echo "::error::FreeGame Radar failed. See the log above."
+          exit 1
